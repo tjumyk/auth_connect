@@ -127,8 +127,44 @@ def _normalize_oauth_config(config: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def _disabled_oauth_stub() -> dict[str, Any]:
+    """Minimal OAuth config used when no file/env config is available."""
+    return {
+        "enabled": False,
+        "resolve_real_ip": False,
+        "whitelist": [],
+        "server": {
+            "url": "http://localhost:8077",
+            "public_url": "http://localhost:8077",
+            "internal_url": "http://localhost:8077",
+            "connect_page": "/oauth/connect",
+            "token_api": "/api/oauth/token",
+            "profile_api": "/api/account/me",
+            "admin_users_api": "/api/admin/users",
+            "admin_user_by_name_api": "/api/admin/user-by-name",
+            "admin_groups_api": "/api/admin/groups",
+            "profile_page": "/settings/profile",
+            "logout_page": "/account/logout",
+            "admin_user_page": "/admin/account/users/u/{uid}",
+            "admin_group_page": "/admin/account/groups/g/{gid}",
+        },
+        "client": {
+            "id": 1,
+            "secret": "disabled",
+            "url": "http://localhost:8080",
+            "callback_path": "/oauth-callback",
+            "profile_path": "/account/profile",
+            "admin_user_path": "/admin/users/<int:uid>",
+            "admin_group_path": "/admin/groups/<int:gid>",
+        },
+    }
+
+
 def load_oauth_config(config_file: str) -> dict[str, Any]:
-    """Load OAuth config from env vars or JSON file and validate it."""
+    """Load OAuth config from env vars or JSON file and validate it.
+
+    Missing config file yields a disabled stub so OAuth is optional at boot.
+    """
     env_config = _build_oauth_config_from_env()
     if env_config is not None:
         return _normalize_oauth_config(validate_oauth_config(env_config))
@@ -136,13 +172,6 @@ def load_oauth_config(config_file: str) -> dict[str, Any]:
     try:
         with open(config_file, encoding="utf-8") as file_obj:
             config = json.load(file_obj)
-    except FileNotFoundError as exc:
-        raise OAuthResultError(
-            "oauth config not found",
-            detail=(
-                f"Cannot find '{config_file}'. Either provide this file or set "
-                "OAUTH_SERVER_PUBLIC_URL/OAUTH_SERVER_INTERNAL_URL (or OAUTH_SERVER_URL), "
-                "OAUTH_CLIENT_URL, and OAUTH_CLIENT_SECRET."
-            ),
-        ) from exc
+    except FileNotFoundError:
+        return _normalize_oauth_config(validate_oauth_config(_disabled_oauth_stub()))
     return _normalize_oauth_config(validate_oauth_config(config))
