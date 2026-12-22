@@ -3,50 +3,30 @@ import { z } from "zod";
 /**
  * Query params accepted by the callback route bound via `oauth.init_app(...)`.
  * Flask route: callback_path -> `_oauth_callback`
+ *
+ * auth_connect v2 uses the OIDC authorization code flow: the provider returns
+ * `code` + `state`, or `error` + `error_description` (+ `state`). The v1
+ * `?token=` and `original_path` callback parameters are gone; the post-login
+ * destination is kept server-side in the pending login session.
  */
 export const OAuthCallbackQuerySchema = z.object({
-  token: z.string().min(1),
+  code: z.string().min(1).optional(),
   state: z.string().optional(),
-  original_path: z.string().optional(),
+  error: z.string().optional(),
+  error_description: z.string().optional(),
 });
 
 /**
  * JSON error body returned by auth_connect for API clients
- * (for example, requires_login/requires_admin and redirect-needed responses).
+ * (for example, requires_login/requires_admin and callback failures).
+ * `code` carries RFC 6749/OIDC codes such as `invalid_state` or
+ * `unmet_authentication_requirements` when one applies.
  */
 export const OAuthErrorResponseSchema = z.object({
   msg: z.string(),
   detail: z.unknown().optional(),
+  code: z.string().optional(),
   redirect_url: z.string().optional(),
-});
-
-/**
- * Route params for admin user redirect route bound in `init_app`.
- * Flask route: client.admin_user_path
- */
-export const AdminUserRouteParamsSchema = z.object({
-  uid: z.coerce.number().int(),
-});
-
-/**
- * Route params for admin group redirect route bound in `init_app`.
- * Flask route: client.admin_group_path
- */
-export const AdminGroupRouteParamsSchema = z.object({
-  gid: z.coerce.number().int(),
-});
-
-/**
- * Route binding shape validated on backend (pydantic) and mirrored for frontend use.
- */
-export const OAuthRouteBindingsSchema = z.object({
-  callback_path: z.string().min(1),
-  profile_path: z.string().min(1),
-  admin_user_path: z.string().min(1),
-  admin_group_path: z.string().min(1),
-  profile_page: z.string().min(1),
-  admin_user_page: z.string().min(1),
-  admin_group_page: z.string().min(1),
 });
 
 /**
@@ -54,9 +34,10 @@ export const OAuthRouteBindingsSchema = z.object({
  */
 export function parseOAuthCallbackQuery(params: URLSearchParams) {
   return OAuthCallbackQuerySchema.parse({
-    token: params.get("token"),
+    code: params.get("code") ?? undefined,
     state: params.get("state") ?? undefined,
-    original_path: params.get("original_path") ?? undefined,
+    error: params.get("error") ?? undefined,
+    error_description: params.get("error_description") ?? undefined,
   });
 }
 
@@ -69,6 +50,3 @@ export function parseOAuthErrorPayload(payload: unknown) {
 
 export type OAuthCallbackQuery = z.infer<typeof OAuthCallbackQuerySchema>;
 export type OAuthErrorResponse = z.infer<typeof OAuthErrorResponseSchema>;
-export type AdminUserRouteParams = z.infer<typeof AdminUserRouteParamsSchema>;
-export type AdminGroupRouteParams = z.infer<typeof AdminGroupRouteParamsSchema>;
-export type OAuthRouteBindings = z.infer<typeof OAuthRouteBindingsSchema>;

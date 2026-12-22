@@ -1,61 +1,78 @@
-"""Backward-compatible public OAuth API exports.
+"""Public API of auth_connect v2.
 
-The implementation now lives under `auth_connect.core`, while this file remains
-the stable import surface.
+The implementation lives under ``core/``; this module is the stable import
+surface. v2 is a deliberate breaking release: it speaks OIDC authorization code
+(with optional S256 PKCE) against ``/oidc/authorize`` + ``/oidc/token``, reads
+the profile from ``/api/account/me`` with ``Authorization: Bearer``, and keeps
+refreshed tokens in the Flask session. The v1 token-exchanging and bearer admin
+helpers are gone; see the README "Migrating from v1" section.
 """
 
-try:  # pragma: no cover - compatibility for direct module import
-    from .core.constants import (
-        ADMIN_GROUP_NAME as _admin_group_name,
-        CONFIG_KEY as _config_key,
-        REQUEST_USER_KEY as _request_user_key,
-        SESSION_ACCESS_TOKEN_KEY as _session_access_token_key,
-        SESSION_UID_KEY as _session_uid_key,
+from __future__ import annotations
+
+try:  # pragma: no cover - package import
+    from .core.config import load_oauth_config
+    from .core.exceptions import (
+        OAuthAPIError,
+        OAuthConfigError,
+        OAuthError,
+        OAuthRequestError,
+        OAuthRequired,
+        OAuthResultError,
+        OAuthStateError,
+        OAuthTokenError,
     )
-    from .core.exceptions import OAuthAPIError, OAuthError, OAuthRequestError, OAuthRequired, OAuthResultError
     from .core.flask_integration import (
-        add_group,
         clear_user,
-        get_group_by_id,
-        get_groups,
+        get_acr,
+        get_amr,
         get_uid,
         get_user,
-        get_user_by_id,
-        get_user_by_id_with_token,
-        get_user_by_name,
-        get_users,
-        get_users_in_group,
         init_app,
         requires_admin,
         requires_login,
     )
     from .core.models import Group, User
-except ImportError:  # pragma: no cover
-    from core.constants import (  # type: ignore
-        ADMIN_GROUP_NAME as _admin_group_name,
-        CONFIG_KEY as _config_key,
-        REQUEST_USER_KEY as _request_user_key,
-        SESSION_ACCESS_TOKEN_KEY as _session_access_token_key,
-        SESSION_UID_KEY as _session_uid_key,
+except ImportError:  # pragma: no cover - direct module import fallback
+    from core.config import load_oauth_config  # type: ignore
+    from core.exceptions import (  # type: ignore
+        OAuthAPIError,
+        OAuthConfigError,
+        OAuthError,
+        OAuthRequestError,
+        OAuthRequired,
+        OAuthResultError,
+        OAuthStateError,
+        OAuthTokenError,
     )
-    from core.exceptions import OAuthAPIError, OAuthError, OAuthRequestError, OAuthRequired, OAuthResultError  # type: ignore
     from core.flask_integration import (  # type: ignore
-        add_group,
         clear_user,
-        get_group_by_id,
-        get_groups,
+        get_acr,
+        get_amr,
         get_uid,
         get_user,
-        get_user_by_id,
-        get_user_by_id_with_token,
-        get_user_by_name,
-        get_users,
-        get_users_in_group,
         init_app,
         requires_admin,
         requires_login,
     )
     from core.models import Group, User  # type: ignore
+
+# v1 names that downstreams may still import. O3-A moved management to the
+# central auth UI (the admin APIs are session-only and reject downstream bearer
+# tokens), so these helpers are intentionally absent in v2. Accessing one fails
+# with an explicit migration message rather than a generic AttributeError.
+_REMOVED_V1_ADMIN_HELPERS = frozenset(
+    {
+        "get_user_by_id",
+        "get_user_by_id_with_token",
+        "get_user_by_name",
+        "get_users",
+        "get_group_by_id",
+        "get_groups",
+        "get_users_in_group",
+        "add_group",
+    }
+)
 
 __all__ = [
     "OAuthError",
@@ -63,20 +80,29 @@ __all__ = [
     "OAuthRequestError",
     "OAuthAPIError",
     "OAuthResultError",
+    "OAuthConfigError",
+    "OAuthStateError",
+    "OAuthTokenError",
     "User",
     "Group",
     "requires_login",
     "requires_admin",
     "get_uid",
     "get_user",
+    "get_acr",
+    "get_amr",
     "clear_user",
-    "get_user_by_id",
-    "get_user_by_id_with_token",
-    "get_user_by_name",
-    "get_users",
-    "get_group_by_id",
-    "get_groups",
-    "get_users_in_group",
-    "add_group",
     "init_app",
+    "load_oauth_config",
 ]
+
+
+def __getattr__(name: str):
+    if name in _REMOVED_V1_ADMIN_HELPERS:
+        raise AttributeError(
+            "auth_connect v2 removed %r: management APIs are session-only "
+            "(O3-A). Remove the call and manage users/groups in the central "
+            "auth UI; the new SDK only reads profile/groups from "
+            "/api/account/me." % name
+        )
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))

@@ -1,27 +1,27 @@
 {
   "enabled": true,
   "resolve_real_ip": false,
-  "whitelist": [
-  ],
+  "whitelist": [],
   "server": {
     "url": "http://localhost:8077",
-    "connect_page": "/oauth/connect",
-    "token_api": "/api/oauth/token",
+    "issuer": "http://localhost:8077",
+    "authorize_endpoint": "/oidc/authorize",
+    "token_endpoint": "/oidc/token",
     "profile_api": "/api/account/me",
-    "admin_users_api": "/api/admin/users",
-    "admin_user_by_name_api": "/api/admin/user-by-name",
-    "admin_groups_api": "/api/admin/groups",
-    "profile_page": "/settings/profile",
-    "admin_user_page": "/admin/account/users/u/{uid}",
-    "admin_group_page": "/admin/account/groups/g/{gid}"
+    "jwks_uri": "/.well-known/jwks",
+    "timeout_seconds": 10
   },
   "client": {
-    "id": 1,
+    "id": 101,
     "secret": "someLongSecret",
     "url": "http://localhost:8888",
     "callback_path": "/oauth-callback",
-    "profile_path": "/account/profile",
-    "admin_user_path": "/admin/users/<int:uid>",
-    "admin_group_path": "/admin/groups/<int:gid>"
+    "scope": "openid profile email",
+    "pkce": true,
+    "require_mfa": false,
+    "acr_values": [],
+    "refresh_leeway_seconds": 30,
+    "refresh_cache_seconds": 30,
+    "pending_ttl_seconds": 600
   }
 }

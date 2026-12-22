@@ -1,7 +1,7 @@
 {
   "clients": [
     {
-      "id": 1,
+      "id": 101,
       "secret": "someLongSecret",
       "redirect_url": "http://localhost:8888/oauth-callback"
     }
@@ -13,6 +13,7 @@
       "email": "admin@mock.local",
       "nickname": "admin",
       "avatar": "",
+      "mfa": true,
       "groups": [{"id": 1}]
     },
     {
@@ -21,6 +22,7 @@
       "email": "user@mock.local",
       "nickname": "user",
       "avatar": "",
+      "mfa": false,
       "groups": [{"id": 2}]
     }
   ],

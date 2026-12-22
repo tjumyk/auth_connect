@@ -1,147 +1,120 @@
-"""HTTP client helpers for OAuth/account/admin API calls."""
+"""HTTP client for the OIDC token endpoint and the account profile API (v2).
+
+DS-02: ``client_secret`` (and all token-endpoint parameters) travel in the POST
+form body, never in the query string.
+DS-03: the access token travels only in ``Authorization: Bearer``. No resource
+call puts a token in the URL.
+"""
 
 from __future__ import annotations
 
+from typing import Any
+
 import requests
 
-from .constants import PARAM_OAUTH_TOKEN
 from .exceptions import OAuthAPIError, OAuthRequestError, OAuthResultError
-from .parsers import parse_group, parse_response_error, parse_user
+from .models import User
+from .parsers import (
+    parse_response_error,
+    parse_token_error,
+    parse_token_response,
+    parse_user,
+)
 from .validation import (
-    validate_add_group_payload,
-    validate_admin_users_payload,
+    validate_refresh_request,
     validate_token_request,
-    validate_token_response,
 )
 
 
-def request_access_token(config, authorization_token):
-    """Exchange an authorization token for an access token."""
-    if not authorization_token:
-        raise OAuthRequestError("authorization token is required")
+def _server_url(config: dict[str, Any], path: str) -> str:
+    return config["server"]["url"] + path
 
-    config_server = config["server"]
-    config_client = config["client"]
-    params = {
-        "client_id": config_client["id"],
-        "client_secret": config_client["secret"],
-        "redirect_url": config_client["url"] + config_client["callback_path"],
-        "token": authorization_token,
-    }
-    params = validate_token_request(params)
 
+def _timeout(config: dict[str, Any]) -> float:
+    return float(config["server"]["timeout_seconds"])
+
+
+def _post_token(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """POST a form body to the token endpoint; never place credentials in the URL."""
+    url = _server_url(config, config["server"]["token_endpoint"])
     try:
-        response = requests.post(config_server["url"] + config_server["token_api"], params)
-    except IOError as exc:
-        raise OAuthAPIError("failed to access OAuth API (access token)") from exc
+        response = requests.post(
+            url,
+            data=payload,
+            headers={"Accept": "application/json"},
+            timeout=_timeout(config),
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise OAuthAPIError("failed to access OIDC token endpoint") from exc
+    if response.status_code != 200:
+        raise parse_token_error(response)
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise OAuthResultError("token response is not JSON") from exc
+    return parse_token_response(data)
 
+
+def request_access_token(config: dict[str, Any], code: str,
+                         redirect_uri: str,
+                         code_verifier: str | None = None) -> dict[str, Any]:
+    """Exchange an authorization code for tokens (``grant_type=authorization_code``)."""
+    if not isinstance(code, str) or not code:
+        raise OAuthRequestError("authorization code is required", status=400)
+    if not isinstance(redirect_uri, str) or not redirect_uri:
+        raise OAuthRequestError("redirect_uri is required", status=400)
+    client_config = config["client"]
+    payload: dict[str, Any] = {
+        "grant_type": "authorization_code",
+        "client_id": client_config["id"],
+        "client_secret": client_config["secret"],
+        "redirect_uri": redirect_uri,
+        "code": code,
+    }
+    if code_verifier:
+        payload["code_verifier"] = code_verifier
+    payload = validate_token_request(payload)
+    return _post_token(config, payload)
+
+
+def request_refresh_token(config: dict[str, Any], refresh_token: str) -> dict[str, Any]:
+    """Rotate a refresh token (``grant_type=refresh_token``)."""
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise OAuthRequestError("refresh token is required", status=400)
+    client_config = config["client"]
+    payload: dict[str, Any] = {
+        "grant_type": "refresh_token",
+        "client_id": client_config["id"],
+        "client_secret": client_config["secret"],
+        "refresh_token": refresh_token,
+    }
+    payload = validate_refresh_request(payload)
+    return _post_token(config, payload)
+
+
+def request_oauth_user(config: dict[str, Any], access_token: str) -> User:
+    """Fetch the current user (with groups) from ``/api/account/me`` using Bearer."""
+    if not isinstance(access_token, str) or not access_token:
+        raise OAuthRequestError("access token is required", status=401, code="invalid_token")
+    url = _server_url(config, config["server"]["profile_api"])
+    headers = {
+        "Authorization": "Bearer " + access_token,
+        "Accept": "application/json",
+    }
+    try:
+        response = requests.get(
+            url,
+            headers=headers,
+            timeout=_timeout(config),
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise OAuthAPIError("failed to access account API") from exc
     if response.status_code != 200:
         raise parse_response_error(response)
     try:
         data = response.json()
     except ValueError as exc:
-        raise OAuthResultError("invalid data format (token)") from exc
-
-    data = validate_token_response(data)
-    token = data.get("access_token")
-    if not token:
-        raise OAuthResultError("access_token is missing or empty")
-    return token
-
-
-def request_resource(config, path, access_token, method="get", **kwargs):
-    """Request OAuth server resource with mandatory oauth access token."""
-    if not access_token:
-        raise OAuthRequestError("access token is required")
-    config_server = config["server"]
-
-    params = dict(kwargs.get("params") or {})
-    params[PARAM_OAUTH_TOKEN] = access_token
-
-    try:
-        response = requests.request(method, config_server["url"] + path, params=params, **kwargs)
-    except IOError as exc:
-        raise OAuthAPIError("failed to access OAuth API") from exc
-
-    if response.status_code // 100 != 2:
-        raise parse_response_error(response)
-    return response
-
-
-def request_resource_json(config, path, access_token, method="get", **kwargs):
-    """Request JSON payload from OAuth server resource."""
-    response = request_resource(config, path, access_token, method, **kwargs)
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise OAuthResultError("invalid data format") from exc
-
-
-def request_oauth_user(config, access_token):
-    """Fetch current user profile from OAuth account API."""
-    data = request_resource_json(config, config["server"]["profile_api"], access_token)
+        raise OAuthResultError("account API response is not JSON") from exc
     return parse_user(data, config["server"]["url"])
-
-
-def get_user_by_id(config, uid, access_token):
-    """Fetch a user by id from admin users API."""
-    path = config["server"]["admin_users_api"].rstrip("/") + "/%d" % uid
-    data = request_resource_json(config, path, access_token)
-    return parse_user(data, config["server"]["url"])
-
-
-def get_user_by_name(config, name, access_token):
-    """Fetch a user by name from admin API."""
-    path = config["server"]["admin_user_by_name_api"].rstrip("/") + "/%s" % name
-    data = request_resource_json(config, path, access_token)
-    return parse_user(data, config["server"]["url"])
-
-
-def get_users(config, access_token):
-    """Fetch all users and expand their group ids to group objects."""
-    data = request_resource_json(config, config["server"]["admin_users_api"], access_token)
-    normalized = validate_admin_users_payload(data)
-    user_dicts = normalized["users"]
-    group_dicts = normalized["groups"]
-    groups = {_group["id"]: parse_group(_group) for _group in group_dicts}
-    users = []
-    for user_dict in user_dicts:
-        user = parse_user(user_dict, config["server"]["url"])
-        for gid in user_dict.get("group_ids", []):
-            if gid in groups:
-                user.groups.append(groups[gid])
-        users.append(user)
-    return users
-
-
-def get_group_by_id(config, gid, access_token):
-    """Fetch a group by id from admin groups API."""
-    path = config["server"]["admin_groups_api"].rstrip("/") + "/%d" % gid
-    data = request_resource_json(config, path, access_token)
-    return parse_group(data)
-
-
-def get_groups(config, access_token):
-    """Fetch all groups from admin groups API."""
-    data = request_resource_json(config, config["server"]["admin_groups_api"], access_token)
-    return [parse_group(group_dict) for group_dict in data]
-
-
-def get_users_in_group(config, gid, access_token):
-    """Fetch users inside a specific group id."""
-    path = config["server"]["admin_groups_api"].rstrip("/") + "/%d/users" % gid
-    data = request_resource_json(config, path, access_token)
-    return [parse_user(user_dict, config["server"]["url"]) for user_dict in data]
-
-
-def add_group(config, access_token, name, description=None):
-    """Create a group via admin groups API."""
-    group_data = validate_add_group_payload({"name": name, "description": description})
-    data = request_resource_json(
-        config,
-        config["server"]["admin_groups_api"],
-        access_token,
-        method="post",
-        json=group_data,
-    )
-    return parse_group(data)
