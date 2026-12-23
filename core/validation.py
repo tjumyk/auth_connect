@@ -72,11 +72,14 @@ def validate_user_payload(payload: Any) -> dict[str, Any]:
 
 def serialize_error_payload(msg: str, detail: Any = None,
                             code: str | None = None,
-                            redirect_url: str | None = None) -> dict[str, Any]:
+                            redirect_url: str | None = None,
+                            retry_after: str | None = None) -> dict[str, Any]:
     """Serialize an API error payload for Flask-bound JSON responses."""
     payload: dict[str, Any] = {"msg": msg, "detail": detail}
     if code is not None:
         payload["code"] = code
+    if retry_after is not None:
+        payload["retry_after"] = retry_after
     if redirect_url is not None:
         payload["redirect_url"] = redirect_url
     if not HAS_PYDANTIC:

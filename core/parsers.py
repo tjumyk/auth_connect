@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .exceptions import OAuthAPIError, OAuthRequestError, OAuthResultError, OAuthTokenError
@@ -25,6 +26,33 @@ def _json_object(response: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_RETRY_AFTER_RE = re.compile(r"^[0-9A-Za-z ,:+-]{1,64}$")
+
+
+def _retry_after(response: Any) -> str | None:
+    """Return a validated ``Retry-After`` header, or None.
+
+    Restricted to delay-seconds/HTTP-date characters and bounded length so a
+    hostile upstream value cannot become a header-injection vector when the
+    SDK propagates it to its own caller.
+    """
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("ascii", "ignore")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or not _RETRY_AFTER_RE.fullmatch(value):
+        return None
+    return value
+
+
 def parse_response_error(response: Any) -> OAuthRequestError | OAuthAPIError:
     """Map a failed account-API response to a typed exception.
 
@@ -42,18 +70,21 @@ def parse_response_error(response: Any) -> OAuthRequestError | OAuthAPIError:
         description = data.get("error_description")
         msg = description if isinstance(description, str) and description else code
         detail = code
+    retry_after = _retry_after(response)
     if 400 <= status < 500:
         return OAuthRequestError(
             msg=msg or ("request rejected (status %d)" % status),
             detail=detail,
             code=code,
             status=status,
+            retry_after=retry_after,
         )
     return OAuthAPIError(
         msg="OIDC/account API failed (status %d)" % status,
         detail=detail,
         code=code,
         status=status,
+        retry_after=retry_after,
     )
 
 
@@ -72,18 +103,21 @@ def parse_token_error(response: Any) -> OAuthTokenError | OAuthAPIError:
         code = data["msg"]
     if description is None and isinstance(data.get("detail"), str):
         description = data["detail"]
+    retry_after = _retry_after(response)
     if 400 <= status < 500:
         return OAuthTokenError(
             msg=description or code or "token request rejected",
             detail=code,
             code=code,
             status=status,
+            retry_after=retry_after,
         )
     return OAuthAPIError(
         msg="OIDC token endpoint failed (status %d)" % status,
         detail=code,
         code=code,
         status=status,
+        retry_after=retry_after,
     )
 
 

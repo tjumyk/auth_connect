@@ -68,6 +68,17 @@ class MockOAuthConfig:
     invalid_token_status: int = 401
     grace_seconds: float = _GRACE_SECONDS
     secret_key: str = "mock-oauth-dev-secret"
+    # Test hooks for token-endpoint failures (D-8). Each is ``(error, status)``;
+    # set to None to restore normal behaviour. The refresh hook runs before the
+    # token is touched, so tests can simulate 429/400/invalid_client and retry.
+    forced_refresh_error: tuple[str, int] | None = None
+    forced_refresh_retry_after: str | None = None
+    forced_code_error: tuple[str, int] | None = None
+    forced_code_retry_after: str | None = None
+    # Test hooks for S-8 (profile id vs ID token sub). ``omit_id_token_sub``
+    # drops the claim entirely; ``id_token_sub_override`` replaces it.
+    omit_id_token_sub: bool = False
+    id_token_sub_override: str | None = None
 
 
 @dataclass
@@ -284,6 +295,14 @@ def create_app(
         response = jsonify(error=error, error_description=description)
         response = no_store(response)
         return response, status
+
+    def forced_token_error(error: str, status: int, retry_after: str | None) -> Any:
+        response, status_code = token_error(
+            error, "forced token endpoint error for tests", status=status
+        )
+        if retry_after:
+            response.headers["Retry-After"] = retry_after
+        return response, status_code
 
     def _client_from_credentials() -> dict[str, Any] | None:
         auth = request.authorization
@@ -579,6 +598,11 @@ def create_app(
         return token_error("unsupported_grant_type", "only authorization_code and refresh_token are supported")
 
     def _grant_authorization_code(client: dict[str, Any]) -> Any:
+        if config.forced_code_error is not None:
+            error_code, error_status = config.forced_code_error
+            return forced_token_error(
+                error_code, error_status, config.forced_code_retry_after
+            )
         code = request.form.get("code", "")
         redirect_uri = request.form.get("redirect_uri", "")
         if not code:
@@ -611,7 +635,6 @@ def create_app(
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": issuer(),
-            "sub": str(record["user_id"]),
             "aud": str(client["id"]),
             "exp": now + _ID_TOKEN_TTL_SECONDS,
             "iat": now,
@@ -619,6 +642,12 @@ def create_app(
             "amr": list(record["amr"]),
             "at_hash": _at_hash(access),
         }
+        if not config.omit_id_token_sub:
+            claims["sub"] = (
+                config.id_token_sub_override
+                if config.id_token_sub_override is not None
+                else str(record["user_id"])
+            )
         if record["acr"] is not None:
             claims["acr"] = record["acr"]
         if record["nonce"]:
@@ -635,6 +664,11 @@ def create_app(
         return no_store(response)
 
     def _grant_refresh_token(client: dict[str, Any]) -> Any:
+        if config.forced_refresh_error is not None:
+            error_code, error_status = config.forced_refresh_error
+            return forced_token_error(
+                error_code, error_status, config.forced_refresh_retry_after
+            )
         value = request.form.get("refresh_token", "")
         if not value:
             return token_error("invalid_request", "refresh_token is required")

@@ -11,14 +11,17 @@ class OAuthError(Exception):
     ``code`` carries a machine-readable RFC 6749/OIDC error code where one
     exists (``invalid_grant``, ``unmet_authentication_requirements``, ...).
     ``status`` is an optional HTTP status suggestion for rendering.
+    ``retry_after`` preserves a validated upstream ``Retry-After`` header
+    (e.g. on a token-endpoint 429) so it can be surfaced to the caller.
     """
 
     def __init__(self, msg: str, detail: Any = None, code: str | None = None,
-                 status: int | None = None):
+                 status: int | None = None, retry_after: str | None = None):
         self.msg = msg
         self.detail = detail
         self.code = code
         self.status = status
+        self.retry_after = retry_after
         super().__init__(msg)
 
 
@@ -45,6 +48,15 @@ class OAuthConfigError(OAuthError):
     """Raised when the client configuration is missing or unsafe (fail fast)."""
 
 
+class OAuthConfigMissingError(OAuthConfigError):
+    """Raised when the configured OAuth config file does not exist.
+
+    A distinct type so ``init_app(missing_config="disabled")`` can turn only a
+    genuinely missing file into a disabled runtime; unreadable or malformed
+    files still fail fast.
+    """
+
+
 class OAuthStateError(OAuthRequestError):
     """Raised when a login callback has a missing, mismatched or expired state."""
 
@@ -64,6 +76,7 @@ __all__ = [
     "OAuthAPIError",
     "OAuthResultError",
     "OAuthConfigError",
+    "OAuthConfigMissingError",
     "OAuthStateError",
     "OAuthTokenError",
 ]

@@ -193,12 +193,20 @@ class ClientApp:
         self._tmpdir.cleanup()
 
 
-def make_client_app(mock_url: str, login_callback: Any = None,
+def make_client_app(mock_url: str | None = None, login_callback: Any = None, *,
+                    raw_config: dict[str, Any] | None = None,
+                    write_config: bool = True,
+                    init_app_kwargs: dict[str, Any] | None = None,
                     **overrides: Any) -> ClientApp:
-    config = build_config(mock_url, **overrides)
+    if raw_config is not None:
+        config = raw_config
+    else:
+        assert mock_url is not None, "mock_url is required unless raw_config is passed"
+        config = build_config(mock_url, **overrides)
     tmpdir = tempfile.TemporaryDirectory(prefix="auth_connect_test_")
     config_path = Path(tmpdir.name) / "oauth.config.json"
-    config_path.write_text(json.dumps(config), encoding="utf-8")
+    if write_config:
+        config_path.write_text(json.dumps(config), encoding="utf-8")
 
     app = Flask(__name__)
     app.secret_key = CLIENT_APP_SECRET
@@ -228,7 +236,24 @@ def make_client_app(mock_url: str, login_callback: Any = None,
     def acr_debug() -> Any:
         return jsonify(acr=oauth.get_acr(), amr=oauth.get_amr())
 
-    oauth.init_app(app, config_file=str(config_path), login_callback=login_callback)
+    @app.route("/skip-status")
+    def skip_status() -> Any:
+        return jsonify(
+            skipped=oauth.is_oauth_skipped(),
+            alias=oauth._is_oauth_skipped(),
+            alias_is_same=(oauth._is_oauth_skipped is oauth.is_oauth_skipped),
+        )
+
+    try:
+        oauth.init_app(
+            app,
+            config_file=str(config_path),
+            login_callback=login_callback,
+            **(init_app_kwargs or {}),
+        )
+    except Exception:
+        tmpdir.cleanup()
+        raise
     return ClientApp(app=app, config=config, config_path=config_path, _tmpdir=tmpdir)
 
 
@@ -254,6 +279,46 @@ def begin_login(client: Any, path: str = "/protected", headers: dict[str, str] |
     )
     location = response.headers["Location"]
     return response, location, query_dict(location)
+
+
+def start_pending_login(app: Flask, client: Any, mock_url: str, *,
+                        original_path: str = "/protected",
+                        acr_values: str | None = None) -> str:
+    """Create a pending login in an existing (logged-in) session.
+
+    Used to exercise a re-login callback while the session still holds valid
+    tokens (for D-8: a failed re-login must preserve or clear them by rule).
+    """
+    from auth_connect.core.oidc import generate_pkce_pair
+    import secrets as _secrets
+
+    state = _secrets.token_urlsafe(32)
+    nonce = _secrets.token_urlsafe(32)
+    verifier, challenge = generate_pkce_pair()
+    params = {
+        "response_type": "code",
+        "client_id": str(CLIENT_ID),
+        "redirect_uri": CALLBACK_URL,
+        "scope": "openid profile email",
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    if acr_values:
+        params["acr_values"] = acr_values
+    authorize_url = mock_url.rstrip("/") + "/oidc/authorize?" + urlencode(params)
+    data = read_session(app, client)
+    data[constants.SESSION_PENDING_KEY] = {
+        "state": state,
+        "nonce": nonce,
+        "code_verifier": verifier,
+        "redirect_uri": CALLBACK_URL,
+        "original_path": original_path,
+        "created_at": time.time(),
+    }
+    write_session(app, client, data)
+    return authorize_url
 
 
 def authorize_at_mock(authorize_url: str, user_id: int = 1) -> Any:

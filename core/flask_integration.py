@@ -6,9 +6,15 @@ Security properties implemented here:
   consumed once. Missing/mismatched/expired state is rejected without a token
   exchange.
 - DS-02 / DS-03: see ``core/client.py``.
-- DS-04: access tokens are refreshed through a process-local single-flight
-  coordinator; ``invalid_grant`` clears local tokens and sends the user back
-  through login (Q2/N3-A).
+- DS-04 / D-8: access tokens are refreshed through a process-local single-flight
+  coordinator; only ``invalid_grant`` clears local tokens and sends the user
+  back through login (Q2/N3-A). 429, other 4xx, 5xx and network failures keep
+  the session and are surfaced with their upstream error code.
+- S-8: the profile ``id`` must match the verified ID token ``sub`` before a
+  login is written to the session.
+- D-3 / D-4: ``is_oauth_skipped()`` reports disabled/uninitialized/whitelisted
+  requests; a minimal ``{"enabled": false}`` config and
+  ``missing_config="disabled"`` boot without a verifier or callback route.
 - O3-A: profile and admin decisions come from ``/api/account/me`` over Bearer
   (which includes groups). No bearer admin API helper is provided.
 - D2-2: ``require_mfa`` (default off) sends ``acr_values`` and fails closed
@@ -31,6 +37,7 @@ from flask import (
     Flask,
     current_app,
     g,
+    has_app_context,
     has_request_context,
     jsonify,
     redirect,
@@ -39,10 +46,11 @@ from flask import (
 )
 
 from . import client
-from .config import load_oauth_config
+from .config import load_oauth_config, normalize_oauth_config
 from .constants import (
     CONFIG_KEY,
     DEFAULT_ACCESS_TTL_SECONDS,
+    DEFAULT_REFRESH_CACHE_SECONDS,
     REQUEST_USER_KEY,
     RUNTIME_EXTENSION_KEY,
     SESSION_ACCESS_TOKEN_KEY,
@@ -57,6 +65,7 @@ from .constants import (
 from .exceptions import (
     OAuthAPIError,
     OAuthConfigError,
+    OAuthConfigMissingError,
     OAuthError,
     OAuthRequestError,
     OAuthRequired,
@@ -86,7 +95,7 @@ class _Runtime:
 
     config: dict[str, Any]
     login_callback: Callable[[User], Any] | None
-    verifier: IdTokenVerifier
+    verifier: IdTokenVerifier | None
     refresh: RefreshCoordinator
 
 
@@ -120,12 +129,12 @@ def _preferred_mime() -> str:
     return "text/html"
 
 
-def _is_oauth_skipped(runtime: _Runtime) -> bool:
+def _runtime_skips_oauth(runtime: _Runtime) -> bool:
     config = runtime.config
     if not config.get("enabled"):
         return True
     whitelist = config.get("whitelist")
-    if whitelist:
+    if whitelist and has_request_context():
         if config.get("resolve_real_ip"):
             ip = request.environ.get("HTTP_X_REAL_IP") or request.remote_addr
         else:
@@ -133,6 +142,29 @@ def _is_oauth_skipped(runtime: _Runtime) -> bool:
         if ip in whitelist:
             return True
     return False
+
+
+def is_oauth_skipped() -> bool:
+    """Return True when OAuth is inactive for the current app/request (D-3).
+
+    True when auth_connect is not initialized on the current app, when the
+    runtime is disabled (``enabled: false`` or ``missing_config="disabled"``),
+    or when the request IP is whitelisted. Requires no arguments so downstream
+    handlers can ask "should this request bypass OAuth?" without reaching into
+    the config dict. Outside an app context it returns True (nothing is
+    initialized).
+    """
+    if not has_app_context():
+        return True
+    runtime = current_app.extensions.get(RUNTIME_EXTENSION_KEY)
+    if runtime is None:
+        return True
+    return _runtime_skips_oauth(runtime)
+
+
+# Compatibility alias kept for downstream code that imported the local-fork
+# helper name. Both names take no arguments and behave identically.
+_is_oauth_skipped = is_oauth_skipped
 
 
 def _sanitize_local_path(path: Any) -> str:
@@ -237,9 +269,19 @@ def _start_login(runtime: _Runtime) -> Any:
 
 
 def _default_error_status(error: OAuthError) -> int:
-    if isinstance(error, (OAuthAPIError, OAuthResultError)):
+    if isinstance(error, OAuthTokenError):
+        # D-8: a rejected refresh is an upstream failure unless the grant is
+        # dead. ``invalid_grant`` is converted to OAuthRequired before this
+        # point; 429 stays 429 so callers can honour Retry-After and retry
+        # instead of being sent through login.
+        return 429 if error.status == 429 else 502
+    if isinstance(error, OAuthAPIError):
+        return 429 if error.status == 429 else 502
+    if isinstance(error, OAuthResultError):
         return 502
     if isinstance(error, OAuthRequestError):
+        if error.status == 429:
+            return 429
         if error.status is not None and 400 <= error.status < 500:
             return error.status
         return 502
@@ -248,13 +290,28 @@ def _default_error_status(error: OAuthError) -> int:
     return 500
 
 
-def _error_response(error: OAuthError, status: int | None = None) -> Any:
+def _error_response(error: OAuthError, status: int | None = None,
+                    headers: dict[str, str] | None = None) -> Any:
     if status is None:
         status = _default_error_status(error)
+    if headers is None and status in (429, 503):
+        retry_after = getattr(error, "retry_after", None)
+        if isinstance(retry_after, str) and retry_after:
+            headers = {"Retry-After": retry_after}
+    retry_after_value = headers.get("Retry-After") if headers else None
     if _preferred_mime() == "text/html":
-        return _error_html(error.msg, error.detail), status
-    payload = serialize_error_payload(error.msg, error.detail, error.code)
-    return jsonify(payload), status
+        body = _error_html(error.msg, error.detail)
+        if headers:
+            return body, status, headers
+        return body, status
+    payload = serialize_error_payload(
+        error.msg, error.detail, error.code, retry_after=retry_after_value
+    )
+    response = jsonify(payload)
+    if headers:
+        for name, value in headers.items():
+            response.headers[name] = value
+    return response, status
 
 
 def _handle_route_error(runtime: _Runtime, error: OAuthError) -> Any:
@@ -322,19 +379,32 @@ def _refresh_tokens(runtime: _Runtime, old_refresh: str) -> TokenSet:
     def _do(refresh_token: str) -> TokenSet:
         try:
             data = client.request_refresh_token(config, refresh_token)
-        except OAuthTokenError as exc:
+        except OAuthTokenError:
             runtime.refresh.invalidate(refresh_token)
-            if exc.code == "invalid_client":
-                raise OAuthAPIError(
-                    "OIDC client authentication failed",
-                    detail=exc.detail,
-                    code=exc.code,
-                    status=exc.status,
-                ) from exc
             raise
         return _token_set_from_response(data, old_refresh=refresh_token)
 
     return runtime.refresh.run(old_refresh, _do)
+
+
+def _refresh_session_tokens(runtime: _Runtime, refresh_token: str) -> TokenSet:
+    """Refresh and persist tokens; only ``invalid_grant`` ends the session (D-8).
+
+    429, ``invalid_request``, ``unsupported_grant_type``, ``invalid_client``,
+    5xx and network failures keep the local session so a retry can succeed and
+    a configuration/rotation problem does not silently log every user out. The
+    error propagates to the caller as a recognisable failure (429 with
+    Retry-After, or 502 with the upstream ``code`` preserved).
+    """
+    try:
+        tokens = _refresh_tokens(runtime, refresh_token)
+    except OAuthTokenError as exc:
+        if exc.code == "invalid_grant":
+            _clear_token_state(runtime)
+            raise OAuthRequired() from exc
+        raise
+    _write_tokens_to_session(tokens)
+    return tokens
 
 
 def _token_needs_refresh(expires_at: Any, leeway: float) -> bool:
@@ -373,16 +443,7 @@ def _get_valid_access_token(runtime: _Runtime) -> str:
         _clear_token_state(runtime)
         raise OAuthRequired()
 
-    try:
-        tokens = _refresh_tokens(runtime, refresh_token)
-    except OAuthTokenError as exc:
-        # invalid_grant (or any other 4xx token rejection): the refresh grant is
-        # dead (expired, revoked family, password change). Clear local state and
-        # send the user through login again -- never assume refresh succeeds.
-        _clear_token_state(runtime)
-        raise OAuthRequired() from exc
-
-    _write_tokens_to_session(tokens)
+    tokens = _refresh_session_tokens(runtime, refresh_token)
     return tokens.access_token
 
 
@@ -405,12 +466,7 @@ def _fetch_user(runtime: _Runtime) -> User:
         if not isinstance(refresh_token, str) or not refresh_token:
             _clear_token_state(runtime)
             raise OAuthRequired() from first_error
-        try:
-            tokens = _refresh_tokens(runtime, refresh_token)
-        except OAuthTokenError as exc:
-            _clear_token_state(runtime)
-            raise OAuthRequired() from exc
-        _write_tokens_to_session(tokens)
+        tokens = _refresh_session_tokens(runtime, refresh_token)
         try:
             return client.request_oauth_user(config, tokens.access_token)
         except OAuthRequestError as second_error:
@@ -423,6 +479,15 @@ def _fetch_user(runtime: _Runtime) -> User:
 def _oauth_callback() -> Any:
     """Handle the redirect from the OIDC provider (code + state)."""
     runtime = _get_runtime()
+    if not runtime.config.get("enabled") or runtime.verifier is None:
+        return _error_response(
+            OAuthRequestError(
+                "OAuth is disabled for this application",
+                code="oauth_disabled",
+                status=400,
+            ),
+            400,
+        )
     config = runtime.config
     pending = session.get(SESSION_PENDING_KEY)
     state = request.args.get("state")
@@ -471,19 +536,9 @@ def _oauth_callback() -> Any:
         if not isinstance(code_verifier, str) or not code_verifier:
             code_verifier = None
 
-        try:
-            token_data = client.request_access_token(
-                config, code, redirect_uri, code_verifier
-            )
-        except OAuthTokenError as exc:
-            if exc.code == "invalid_client":
-                raise OAuthAPIError(
-                    "OIDC client authentication failed",
-                    detail=exc.detail,
-                    code=exc.code,
-                    status=exc.status,
-                ) from exc
-            raise
+        token_data = client.request_access_token(
+            config, code, redirect_uri, code_verifier
+        )
 
         tokens = _token_set_from_response(token_data)
         claims = runtime.verifier.verify(
@@ -501,13 +556,35 @@ def _oauth_callback() -> Any:
             )
 
         user = client.request_oauth_user(config, tokens.access_token)
+        # S-8: the profile must describe the same subject the ID token was
+        # issued to; a mismatch means the token/profile pair is inconsistent
+        # (or a cache/proxy mixed two users). Reject before any session write.
+        subject = claims.get("sub")
+        if (
+            not isinstance(subject, str)
+            or not subject
+            or not secrets.compare_digest(subject, str(user.id))
+        ):
+            raise OAuthResultError(
+                "profile user does not match the ID token subject",
+                detail="subject_mismatch",
+                code="subject_mismatch",
+            )
         _store_login_session(runtime, tokens, user, claims)
         target = _sanitize_local_path(pending.get("original_path"))
         return redirect(config["client"]["url"] + target)
     except OAuthStateError as error:
         return _error_response(error, error.status)
     except OAuthTokenError as error:
-        return _error_response(error, error.status if error.status in (400, 401, 403) else 502)
+        if error.code == "invalid_grant":
+            # D-8: only an invalid grant clears local OAuth token state. Other
+            # token errors preserve an existing session; they are surfaced as
+            # retryable/upstream failures below.
+            _clear_token_state(runtime)
+            return _error_response(error, 400)
+        if error.status == 429:
+            return _error_response(error, 429)
+        return _error_response(error, 502)
     except OAuthRequestError as error:
         return _error_response(error, error.status if error.status in (400, 401, 403) else 400)
     except OAuthResultError as error:
@@ -574,7 +651,7 @@ def requires_admin(f: Callable[..., Any]) -> Callable[..., Any]:
 def get_user() -> User | None:
     """Return the current user, refreshing the access token when needed."""
     runtime = _get_runtime()
-    if _is_oauth_skipped(runtime):
+    if _runtime_skips_oauth(runtime):
         return None
     user = g.get(REQUEST_USER_KEY)
     if user is not None:
@@ -616,25 +693,61 @@ def clear_user() -> None:
     session.pop(SESSION_PENDING_KEY, None)
 
 
+def _initialize_runtime(app: Flask, config: dict[str, Any],
+                        login_callback: Callable[[User], Any] | None) -> _Runtime:
+    enabled = bool(config.get("enabled"))
+    client_config = config.get("client") or {}
+    runtime = _Runtime(
+        config=config,
+        login_callback=login_callback,
+        verifier=IdTokenVerifier(config) if enabled else None,
+        refresh=RefreshCoordinator(float(
+            client_config.get("refresh_cache_seconds", DEFAULT_REFRESH_CACHE_SECONDS)
+        )),
+    )
+    app.config[CONFIG_KEY] = config
+    app.extensions[RUNTIME_EXTENSION_KEY] = runtime
+    if enabled:
+        app.add_url_rule(client_config["callback_path"], None, _oauth_callback)
+    return runtime
+
+
 def init_app(app: Flask, config_file: str = "oauth.config.json",
-             login_callback: Callable[[User], Any] | None = None) -> None:
+             login_callback: Callable[[User], Any] | None = None, *,
+             missing_config: str = "fail") -> None:
     """Load and validate config, then bind the OIDC callback route.
 
     Configuration errors raise :class:`OAuthConfigError` immediately (fail
     fast). Only the callback route is registered; v1's profile/admin redirect
     helpers are retired, and user/group management belongs to the central auth
     UI (O3-A).
+
+    ``missing_config`` (keyword-only, D-4/S-4):
+
+    * ``"fail"`` (default): a missing config file raises
+      :class:`OAuthConfigError`, preserving the fail-fast default.
+    * ``"disabled"``: a missing config file logs a warning and starts an
+      explicitly disabled runtime (no callback route, no ID-token verifier, no
+      network calls). Unreadable/malformed config files still fail fast.
+
+    A disabled runtime skips OAuth: ``requires_login`` runs the view with
+    ``get_user() is None`` (no authentication), and ``requires_admin`` answers
+    401. It is intended only for local/development/compatibility setups that
+    must boot without an OAuth config; never use it in production.
     """
-    config = load_oauth_config(config_file)
-    runtime = _Runtime(
-        config=config,
-        login_callback=login_callback,
-        verifier=IdTokenVerifier(config),
-        refresh=RefreshCoordinator(float(config["client"]["refresh_cache_seconds"])),
-    )
-    app.config[CONFIG_KEY] = config
-    app.extensions[RUNTIME_EXTENSION_KEY] = runtime
-    app.add_url_rule(config["client"]["callback_path"], None, _oauth_callback)
+    if missing_config not in ("fail", "disabled"):
+        raise OAuthConfigError("missing_config must be 'fail' or 'disabled'")
+    try:
+        config = load_oauth_config(config_file)
+    except OAuthConfigMissingError:
+        if missing_config == "fail":
+            raise
+        app.logger.warning(
+            "OAuth config file %r not found; starting with OAuth disabled "
+            "(missing_config='disabled')", str(config_file)
+        )
+        config = normalize_oauth_config({"enabled": False})
+    _initialize_runtime(app, config, login_callback)
 
 
 __all__ = [
@@ -646,6 +759,8 @@ __all__ = [
     "get_amr",
     "get_uid",
     "get_user",
+    "is_oauth_skipped",
+    "_is_oauth_skipped",
     "init_app",
     "requires_admin",
     "requires_login",

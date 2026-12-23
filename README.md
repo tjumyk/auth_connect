@@ -101,9 +101,23 @@ pip install "pydantic>=2,<3"
 - If `/api/account/me` rejects the token (`401` **or** `403`, matching the auth
   server's current mapping), one refresh is attempted and the profile call is
   retried once.
-- `invalid_grant` (expired/revoked family, password change, revocation, ...)
-  clears the local OAuth session and sends the user through login again
-  (Q2/N3-A). Transient failures (network/5xx) return `502` and keep the session.
+- **Only `invalid_grant` clears the local session** (D-8). That code means the
+  grant itself is dead (expired/revoked family, password change, full
+  revocation, ...), so the SDK clears local tokens and sends the user through
+  login again (Q2/N3-A).
+- Other refresh/token failures keep the session so a retry can succeed without
+  logging everyone out:
+  - HTTP `429` (e.g. the token endpoint's client-auth throttle) is surfaced as
+    `429` with `Retry-After` (and JSON `retry_after`); the client may retry.
+  - `invalid_request`, `unsupported_grant_type`, `invalid_client`, other 4xx
+    token errors, 5xx and network failures are surfaced as `502` with the
+    upstream `code` preserved. The session/tokens remain in place.
+- After a refresh succeeds, a repeated `/api/account/me` `401`/`403` still
+  clears the session and requires login: that is the server rejecting the user
+  or token, not a transient failure.
+- The profile user `id` must equal the verified ID token `sub` (S-8). A mismatch
+  rejects the login (`400`, code `subject_mismatch`) before anything is written
+  to the session; missing/empty `sub` is rejected while verifying the ID token.
 - `require_mfa` is re-checked against the stored `acr`/`amr`; enabling it
   invalidates existing non-MFA sessions.
 
@@ -133,7 +147,7 @@ Do not commit `oauth.config.json` (it contains a secret); it is listed in
 
 | Key | Description |
 |-----|-------------|
-| `enabled` | If `false`, OAuth is skipped; `get_user()` returns `None` in protected routes. Default `true`. |
+| `enabled` | If `false`, OAuth is skipped; `get_user()` returns `None` in protected routes. Default `true`. A disabled config may be the minimal `{"enabled": false}` (see "Disabled configuration"). |
 | `resolve_real_ip` | If `true`, whitelist checks use `X-Real-IP` (behind a trusted proxy). Default `false`. |
 | `whitelist` | Client IPs that skip OAuth. Default `[]`. |
 | `server.url` | Auth server base URL (`http://` or `https://`), no query/fragment. Required. |
@@ -159,7 +173,50 @@ Validation is fail-fast (`OAuthConfigError`) at `init_app`: missing/empty client
 secret, missing credentials, non-`http(s)` URLs, invalid callback path, scope
 without `openid`, unknown keys, or **any v1 key** (`connect_page`, `token_api`,
 `admin_users_api`, `profile_path`, `admin_user_path`, `admin_group_path`, ...)
-are rejected rather than silently ignored.
+are rejected rather than silently ignored. `server` and `client` are required
+when `enabled` is true; if either is supplied in a disabled config, both are
+still fully validated (a disabled flag must not hide retired keys or a missing
+secret).
+
+### Disabled configuration and `missing_config` (D-4 / S-4)
+
+For local/development/compatibility setups that must boot without a full OAuth
+configuration, a **minimal disabled config** is valid:
+
+```json
+{"enabled": false}
+```
+
+`whitelist` and `resolve_real_ip` are still accepted alongside it. When
+disabled:
+
+- `init_app` registers **no callback route** and constructs **no ID-token
+  verifier**; no OAuth network calls are made;
+- `get_user()` returns `None`, `is_oauth_skipped()` returns `True`, and
+  `requires_login` runs the view without authentication (`requires_admin`
+  answers `401`);
+- an existing full config with `"enabled": false` is also accepted (and
+  validated); a config that supplies only one of `server`/`client` is rejected.
+
+`init_app` also accepts a keyword-only `missing_config` policy:
+
+```python
+oauth.init_app(app, config_file="oauth.config.json", missing_config="fail")      # default
+oauth.init_app(app, config_file="oauth.config.json", missing_config="disabled")  # missing file -> disabled
+```
+
+- **`"fail"` (default)** keeps the fail-fast behaviour: a missing config file
+  raises `OAuthConfigError` during startup.
+- **`"disabled"`** turns only a *missing* config file into a warning plus a
+  minimal disabled runtime. Unreadable files, bad JSON, invalid config or v1
+  keys still fail fast.
+
+> **Warning:** a disabled runtime **does not authenticate users**:
+> `requires_login` views run with `get_user() is None`. `enabled: false` and
+> `missing_config="disabled"` are for local development, tests or explicit
+> compatibility stubs — never a production posture. Prefer `is_oauth_skipped()`
+> in handlers instead of inspecting `server`/`client`, which are `None` in the
+> minimal form.
 
 ## Decorators and API
 
@@ -172,14 +229,21 @@ are rejected rather than silently ignored.
 - **`oauth.get_user()`** — current `User` (or `None` when OAuth is disabled or
   whitelisted). Refreshes tokens as needed.
 - **`oauth.get_uid()`** — current user id from the session, or `None`.
+- **`oauth.is_oauth_skipped()`** — `True` when OAuth is inactive for the
+  current app/request: `auth_connect` is not initialized on the app, the runtime
+  is disabled (`enabled: false` or `missing_config="disabled"`), or the request
+  IP is whitelisted (`resolve_real_ip` aware). Takes no arguments.
+  `oauth._is_oauth_skipped` is kept as an identical compatibility alias
+  (`oauth._is_oauth_skipped is oauth.is_oauth_skipped`). Outside an app context
+  it returns `True`.
 - **`oauth.get_acr()` / `oauth.get_amr()`** — `acr` string and `amr` list asserted
   by the ID token at login.
 - **`oauth.clear_user()`** — removes OAuth tokens, uid, `acr`/`amr` and any
   pending login from the session (use it for logout).
-- **`oauth.init_app(app, config_file="oauth.config.json", login_callback=None)`**
-  — load/validate config, bind the callback route. `login_callback(user)` is
-  called from `requires_login`/`requires_admin`; a non-`None` return value
-  replaces the wrapped view's response.
+- **`oauth.init_app(app, config_file="oauth.config.json", login_callback=None, *, missing_config="fail")`**
+  — load/validate config, bind the callback route (unless disabled).
+  `login_callback(user)` is called from `requires_login`/`requires_admin`; a
+  non-`None` return value replaces the wrapped view's response.
 
 `User` has: `id`, `name`, `email`, `nickname`, `avatar`, `groups`, `acr`, `amr`
 and `is_admin`. `Group` has: `id`, `name`, `description`.
@@ -242,9 +306,18 @@ PKCE and, when a challenge is present, verify only `S256`.
   (for example on password change, disabled account, or replay detection).
 - The ID token is verified before its claims are trusted; it is not persisted in
   the session.
+- The `/api/account/me` profile `id` is cross-checked against the verified ID
+  token `sub` before a login is stored (S-8), so a token/profile mismatch
+  cannot establish a session.
 - Error pages HTML-escape messages/details (`html.escape`), fixing the v1
   unescaped error sink (AUTH-059).
-- Error JSON bodies are `{"msg", "detail", "code"?, "redirect_url"?}`.
+- Error JSON bodies are `{"msg", "detail", "code"?, "retry_after"?, "redirect_url"?}`.
+  On a throttled (`429`) token/profile response the upstream `Retry-After` is
+  captured only after validating it as a short delay-seconds/HTTP-date value and
+  is propagated as both the header and `retry_after`; it is never copied blindly
+  into a response header. Other 5xx failures are surfaced as `502`.
+- A disabled runtime (`enabled: false` / `missing_config="disabled"`) skips
+  authentication entirely; see "Disabled configuration and `missing_config`".
 - Token/profile/JWKS requests use configured timeouts and do not follow HTTP
   redirects (so a redirect cannot forward the client secret or bearer token).
   Place the service behind HTTPS / a trusted reverse proxy; never put secrets or
@@ -254,13 +327,28 @@ PKCE and, when a challenge is present, verify only `S256`.
 
 - `requires_login` / `requires_admin` with JSON clients and no session: `401`
   with `redirect_url` (the authorize URL).
-- Callback failures: `400` for invalid/expired state, missing code, malformed
-  token/ID token; `403` for `access_denied` / `unmet_authentication_requirements`;
-  `502` for upstream/token-client failures. `code` carries the RFC 6749/OIDC
-  error when available (`invalid_state`, `invalid_request`, `access_denied`,
-  `unmet_authentication_requirements`, ...).
-- Protected routes when the profile/refresh call fails transiently: `502`, with
-  the session kept so the next request can retry.
+- Callback failures:
+  - `400` for invalid/expired state, missing code, malformed token/ID token,
+    `subject_mismatch`, and token-endpoint `invalid_grant` (this also clears
+    any existing local OAuth token state);
+  - `403` for `access_denied` / `unmet_authentication_requirements`;
+  - `429` (with `Retry-After` / `retry_after`) when the token endpoint is
+    throttled; an existing session is preserved;
+  - `502` for `invalid_client`, `invalid_request`, `unsupported_grant_type`,
+    other token-endpoint 4xx, 5xx, network and other upstream failures; an
+    existing session is preserved.
+  `code` carries the RFC 6749/OIDC error when available (`invalid_state`,
+  `invalid_request`, `invalid_grant`, `access_denied`,
+  `unmet_authentication_requirements`, `subject_mismatch`, ...).
+- Protected routes (refresh/profile):
+  - `429` with `Retry-After` / `retry_after` when the token or profile endpoint
+    is throttled; the session is kept and the request may be retried;
+  - `502` with the upstream `code` preserved for `invalid_client`,
+    `invalid_request`, `unsupported_grant_type`, other 4xx, 5xx, network or
+    malformed-response failures; the session is kept;
+  - only `invalid_grant` (or a profile `401`/`403` that persists after a
+    successful refresh, or a missing refresh token) clears the session and
+    starts login again.
 
 ## Validation mode (optional pydantic)
 
@@ -349,6 +437,8 @@ matches the mock client's `redirect_url`.
 | `profile_path`/`admin_user_path`/`admin_group_path` redirect routes | removed; link to the central UI directly |
 | frontend `AdminUserRouteParamsSchema`, `AdminGroupRouteParamsSchema`, `OAuthRouteBindingsSchema` | removed with the redirect-route bindings |
 | `server.connect_page`, `token_api`, `admin_*_api` | `server.authorize_endpoint`, `token_endpoint`, `profile_api`, `jwks_uri` |
+| local-fork `_is_oauth_skipped` | public `is_oauth_skipped()`; `_is_oauth_skipped` remains as an identical alias |
+| "boot without OAuth config" local stub | minimal `{"enabled": false}` and/or `init_app(..., missing_config="disabled")` |
 | `oauth.config.json` secret may be old shared secret | required own client `id` + new `secret`; legacy keys fail fast |
 | `requirements.txt`: flask, requests | adds `PyJWT[crypto]` |
 
@@ -365,12 +455,24 @@ Typical downstream changes:
 5. Remove links to `url_for("admin_user")`, `url_for("admin_group")`,
    `url_for("account_profile")`; the SDK no longer registers those redirect
    routes.
+6. Replace local-fork `_is_oauth_skipped` imports with `oauth.is_oauth_skipped()`
+   (the underscore alias still works).
+
+### Deferred (not in this release)
+
+The following local-fork/enterprise features are deliberately **not** provided
+by v2 yet: calling `login_callback` inside the OAuth callback (it is still
+called from `requires_login`/`requires_admin`), `User.mobile`/`real_name`,
+`server.public_url`/`internal_url`, `OAUTH_*` environment-variable config,
+`build_oauth_connect_url`, and `build_oauth_logout_url`. `clear_user()` remains
+a local logout (no RP-initiated logout).
 
 ## File layout
 
 ```
 auth_connect/
 ├── __init__.py
+├── CHANGELOG.md
 ├── README.md
 ├── oauth.py                      # Public facade (v2 surface; removed v1 names raise advice)
 ├── frontend/                     # Frontend Zod schema package
@@ -392,7 +494,16 @@ auth_connect/
 ├── oauth.config.example.json
 ├── oauth.mock.config.example.json
 ├── requirements.txt
-└── tests/                        # unittest suite (mock OIDC end-to-end + units)
+└── tests/                        # unittest suite
+    ├── test_oauth_flow.py        # mock OIDC end-to-end (DS-01..04, O3-A, D2-2)
+    ├── test_config.py            # config validation / O2-A
+    ├── test_oidc_helpers.py      # PKCE, ID token, parsing, Retry-After
+    ├── test_refresh_coordinator.py
+    ├── test_error_handling.py    # D-8: only invalid_grant clears the session
+    ├── test_disabled_and_skip.py # D-3/D-4: is_oauth_skipped, minimal disabled
+    ├── test_subject_binding.py   # S-8: profile id vs ID token sub
+    ├── test_real_server_contract.py  # D-9: env-gated real auth server contract
+    └── test_optional_pydantic.py
 ```
 
 ## Tests
@@ -402,11 +513,72 @@ auth_connect/
 python -m unittest discover -s tests -v
 ```
 
+Default run (no real-server env): **144 tests pass**, with the two D-9
+real-server classes reported as skipped (`OK (skipped=2)`); no external service
+is required. With the D-9 env configured, the suite runs **151 tests**.
+
 The suite covers: state/nonce/verifier binding and replay/expiry rejection, DS-02
 (body-only client secret), DS-03 (Bearer-only profile, query token refused),
 DS-04 (automatic refresh, concurrent single-flight, 401/403 refresh-retry,
-`invalid_grant` logout, transient failure handling), O3-A (profile groups/admin
+`invalid_grant` logout, transient failure handling), D-8 (only `invalid_grant`
+clears the session; 429/`invalid_request`/`unsupported_grant_type`/
+`invalid_client`/other 4xx/5xx/network preserve it and return identifiable
+errors with `Retry-After` where applicable), O3-A (profile groups/admin
 decision, removed v1 admin helpers), D2-2 (`require_mfa`, `acr_values`,
 `acr`/`amr`, fail-closed when the server ignores `acr_values`), optional S256
 PKCE, O2-A config isolation/legacy rejection, ID-token claim/signature checks,
-path safety, and the no-pydantic fallback.
+S-8 profile `id` vs ID token `sub`, D-3 `is_oauth_skipped()` and its alias,
+D-4/S-4 minimal `{"enabled": false}` and `missing_config`, path safety, and the
+no-pydantic fallback.
+
+### Real-server contract tests (D-9)
+
+`tests/test_real_server_contract.py` is **opt-in** and skipped unless
+`AUTH_CONNECT_REAL_URL` is set. It drives the SDK against a running auth server:
+discovery/issuer and public RS256 JWKS; a real browser-equivalent password
+(+TOTP when the account has MFA) login through `/oidc/authorize`, including
+`/mfa/step-up` when needed; ID token `acr`/`amr` truthfulness and `require_mfa`;
+`/api/account/me` with Bearer; and refresh-token rotation.
+
+```bash
+AUTH_CONNECT_REAL_URL=https://auth.example \
+AUTH_CONNECT_REAL_CLIENT_ID=13 \
+AUTH_CONNECT_REAL_CLIENT_SECRET='…' \
+AUTH_CONNECT_REAL_REDIRECT_URI=https://app.example/oauth-callback \
+AUTH_CONNECT_REAL_USERNAME=contract-user \
+AUTH_CONNECT_REAL_PASSWORD='…' \
+# only when the test account has TOTP MFA enrolled (base32 secret):
+AUTH_CONNECT_REAL_TOTP_SECRET='…' \
+python -m unittest discover -s tests -p "test_real_server_contract.py" -v
+```
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `AUTH_CONNECT_REAL_URL` | yes (enables the module) | Public auth base URL, including any `SITE.base_url` mount (e.g. `https://auth.example/id`). |
+| `AUTH_CONNECT_REAL_ISSUER` | no | Expected issuer if `SITE.issuer` differs from `AUTH_CONNECT_REAL_URL`; otherwise discovery's issuer must equal the URL. |
+| `AUTH_CONNECT_REAL_CLIENT_ID` / `_SECRET` | for login tests | A real OIDC client whose `redirect_url` is `AUTH_CONNECT_REAL_REDIRECT_URI`. |
+| `AUTH_CONNECT_REAL_REDIRECT_URI` | for login tests | Exact registered redirect URI; the test derives `client.url` + `callback_path` from it. |
+| `AUTH_CONNECT_REAL_USERNAME` / `_PASSWORD` | for login tests | A normal account (no `mfa_reenroll_required`, no restricted/temp-password scope). |
+| `AUTH_CONNECT_REAL_TOTP_SECRET` | for MFA accounts | Base32 TOTP secret; required when the account has MFA enabled (otherwise login tests skip). |
+| `AUTH_CONNECT_REAL_TIMEOUT` | no | HTTP timeout (default `15` seconds). |
+
+Prerequisites and behaviour:
+
+- The client must be public or the account must be in its `allowed_groups`;
+  CAPTCHA must be disabled for the test path (or the source IP must not trigger
+  it), and the auth server must be reachable from the test host.
+- Tests use a unique temporary config file (0600, removed afterwards); they never
+  print secrets. Closed-loop redirects are handled by the Flask test client, so
+  the redirect URI does not need to resolve to a running app.
+- Environmental preconditions (missing variables, CAPTCHA required, restricted
+  account, MFA account without a TOTP secret) produce **skips**; contract
+  mismatches (wrong issuer, missing capabilities, rejected Bearer profile,
+  missing `acr`/`amr`, failed refresh) fail.
+- MFA accounts exercise the positive `require_mfa` path (verified `acr` is
+  REFEDS MFA and `amr` contains `otp`); password-only accounts assert that MFA
+  is **not** fabricated and that `require_mfa` fails closed with
+  `unmet_authentication_requirements`.
+- Verified locally against the auth backend with both a password-only account
+  and a TOTP-MFA account (11 tests each, including discovery, login, Bearer
+  profile, refresh and `require_mfa`). Do not commit real URLs, credentials or
+  secrets.

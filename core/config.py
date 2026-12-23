@@ -21,7 +21,7 @@ from .constants import (
     LEGACY_SERVER_CONFIG_KEYS,
     MFA_ACR,
 )
-from .exceptions import OAuthConfigError, OAuthResultError
+from .exceptions import OAuthConfigError, OAuthConfigMissingError, OAuthResultError
 from .validation import validate_oauth_config
 
 _TOP_LEVEL_KEYS = frozenset(
@@ -188,15 +188,49 @@ def normalize_oauth_config(raw: Any) -> dict[str, Any]:
     Raises ``OAuthConfigError`` for missing secrets/credentials, unsafe URLs,
     retired v1 keys, or malformed values. Never includes the client secret in
     an error message.
+
+    A disabled configuration may be minimal (``{"enabled": false}``): neither
+    ``server`` nor ``client`` is then required, because no OAuth flow, verifier
+    or network call will be constructed. If either section is supplied in a
+    disabled config, both are still fully validated (so retired v1 keys and
+    malformed values keep failing fast instead of silently rotting).
     """
     if not isinstance(raw, dict):
         raise OAuthConfigError("OAuth config must be a JSON object")
+
+    _reject_unknown(raw, _TOP_LEVEL_KEYS, "root")
+
+    enabled = _as_bool(raw.get("enabled"), "enabled", True)
+    resolve_real_ip = _as_bool(raw.get("resolve_real_ip"), "resolve_real_ip", False)
+    whitelist_raw = raw.get("whitelist")
+    if whitelist_raw is None:
+        whitelist: list[str] = []
+    elif isinstance(whitelist_raw, list) and all(isinstance(x, str) for x in whitelist_raw):
+        whitelist = list(whitelist_raw)
+    else:
+        raise OAuthConfigError("config 'whitelist' must be a list of strings")
+
+    raw_server_present = raw.get("server") is not None
+    raw_client_present = raw.get("client") is not None
+    if not enabled:
+        if not raw_server_present and not raw_client_present:
+            return _validated_config({
+                "enabled": False,
+                "resolve_real_ip": resolve_real_ip,
+                "whitelist": whitelist,
+                "server": None,
+                "client": None,
+            })
+        if raw_server_present != raw_client_present:
+            raise OAuthConfigError(
+                "disabled OAuth config must omit both 'server' and 'client', "
+                "or provide both"
+            )
 
     raw_server = _as_mapping(raw.get("server"), "server")
     raw_client = _as_mapping(raw.get("client"), "client")
     _reject_legacy(raw_server, LEGACY_SERVER_CONFIG_KEYS, "server")
     _reject_legacy(raw_client, LEGACY_CLIENT_CONFIG_KEYS, "client")
-    _reject_unknown(raw, _TOP_LEVEL_KEYS, "root")
     _reject_unknown(raw_server, _SERVER_KEYS, "server")
     _reject_unknown(raw_client, _CLIENT_KEYS, "client")
 
@@ -246,17 +280,9 @@ def normalize_oauth_config(raw: Any) -> dict[str, Any]:
                              DEFAULT_PENDING_TTL_SECONDS, minimum=0,
                              exclusive_minimum=True)
 
-    whitelist_raw = raw.get("whitelist")
-    if whitelist_raw is None:
-        whitelist: list[str] = []
-    elif isinstance(whitelist_raw, list) and all(isinstance(x, str) for x in whitelist_raw):
-        whitelist = list(whitelist_raw)
-    else:
-        raise OAuthConfigError("config 'whitelist' must be a list of strings")
-
     normalized = {
-        "enabled": _as_bool(raw.get("enabled"), "enabled", True),
-        "resolve_real_ip": _as_bool(raw.get("resolve_real_ip"), "resolve_real_ip", False),
+        "enabled": enabled,
+        "resolve_real_ip": resolve_real_ip,
         "whitelist": whitelist,
         "server": server,
         "client": {
@@ -274,6 +300,10 @@ def normalize_oauth_config(raw: Any) -> dict[str, Any]:
         },
     }
 
+    return _validated_config(normalized)
+
+
+def _validated_config(normalized: dict[str, Any]) -> dict[str, Any]:
     try:
         return validate_oauth_config(normalized)
     except OAuthResultError as exc:
@@ -285,6 +315,10 @@ def load_oauth_config(config_file: str | os.PathLike[str]) -> dict[str, Any]:
     try:
         with open(config_file, encoding="utf-8") as file_obj:
             raw = json.load(file_obj)
+    except FileNotFoundError as exc:
+        raise OAuthConfigMissingError(
+            "OAuth config file not found: %s" % config_file
+        ) from exc
     except OSError as exc:
         raise OAuthConfigError("cannot read OAuth config file: %s" % config_file) from exc
     except ValueError as exc:

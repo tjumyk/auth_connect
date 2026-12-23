@@ -59,10 +59,12 @@ def _b64json(value: dict) -> str:
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, payload=None, text: str = "") -> None:
+    def __init__(self, status_code: int, payload=None, text: str = "",
+                 headers: dict[str, str] | None = None) -> None:
         self.status_code = status_code
         self._payload = payload
         self.text = text
+        self.headers = headers or {}
 
     def json(self):
         if self._payload is None:
@@ -277,6 +279,31 @@ class TokenParsingTests(unittest.TestCase):
 
         upstream = parse_response_error(_FakeResponse(502, None, "bad gateway"))
         self.assertIsInstance(upstream, OAuthAPIError)
+
+    def test_retry_after_is_captured_and_validated(self) -> None:
+        token_error = parse_token_error(_FakeResponse(
+            429,
+            {"error": "invalid_client", "error_description": "too many attempts"},
+            headers={"Retry-After": "42"},
+        ))
+        self.assertIsInstance(token_error, OAuthTokenError)
+        self.assertEqual(token_error.status, 429)
+        self.assertEqual(token_error.code, "invalid_client")
+        self.assertEqual(token_error.retry_after, "42")
+
+        account_error = parse_response_error(_FakeResponse(
+            429, {"msg": "slow down"}, headers={"Retry-After": "7"}
+        ))
+        self.assertIsInstance(account_error, OAuthRequestError)
+        self.assertEqual(account_error.status, 429)
+        self.assertEqual(account_error.retry_after, "7")
+
+        # Header injection / arbitrary text must not be propagated.
+        for bad in ("42\r\nX-Evil: 1", "", "x" * 200, "not a header value!"):
+            errored = parse_token_error(_FakeResponse(
+                429, {"error": "invalid_client"}, headers={"Retry-After": bad}
+            ))
+            self.assertIsNone(errored.retry_after, repr(bad))
 
     def test_parse_user_with_groups_and_relative_avatar(self) -> None:
         user = parse_user({

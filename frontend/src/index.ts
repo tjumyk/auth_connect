@@ -26,6 +26,8 @@ export const OAuthErrorResponseSchema = z.object({
   msg: z.string(),
   detail: z.unknown().optional(),
   code: z.string().optional(),
+  /** Present on retryable errors (e.g. HTTP 429) when the provider sent Retry-After. */
+  retry_after: z.string().optional(),
   redirect_url: z.string().optional(),
 });
 

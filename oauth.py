@@ -15,6 +15,7 @@ try:  # pragma: no cover - package import
     from .core.exceptions import (
         OAuthAPIError,
         OAuthConfigError,
+        OAuthConfigMissingError,
         OAuthError,
         OAuthRequestError,
         OAuthRequired,
@@ -29,6 +30,8 @@ try:  # pragma: no cover - package import
         get_uid,
         get_user,
         init_app,
+        is_oauth_skipped,
+        _is_oauth_skipped,
         requires_admin,
         requires_login,
     )
@@ -38,6 +41,7 @@ except ImportError:  # pragma: no cover - direct module import fallback
     from core.exceptions import (  # type: ignore
         OAuthAPIError,
         OAuthConfigError,
+        OAuthConfigMissingError,
         OAuthError,
         OAuthRequestError,
         OAuthRequired,
@@ -52,6 +56,8 @@ except ImportError:  # pragma: no cover - direct module import fallback
         get_uid,
         get_user,
         init_app,
+        is_oauth_skipped,
+        _is_oauth_skipped,
         requires_admin,
         requires_login,
     )
@@ -81,6 +87,7 @@ __all__ = [
     "OAuthAPIError",
     "OAuthResultError",
     "OAuthConfigError",
+    "OAuthConfigMissingError",
     "OAuthStateError",
     "OAuthTokenError",
     "User",
@@ -91,6 +98,8 @@ __all__ = [
     "get_user",
     "get_acr",
     "get_amr",
+    "is_oauth_skipped",
+    "_is_oauth_skipped",
     "clear_user",
     "init_app",
     "load_oauth_config",

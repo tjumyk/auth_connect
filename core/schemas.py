@@ -93,6 +93,7 @@ if HAS_PYDANTIC:
         msg: str
         detail: Any | None = None
         code: str | None = None
+        retry_after: str | None = None
         redirect_url: str | None = None
 
 
@@ -129,15 +130,20 @@ if HAS_PYDANTIC:
 
 
     class OAuthConfigPayload(BaseModel):
-        """Top-level oauth config payload loaded from JSON (normalized)."""
+        """Top-level oauth config payload loaded from JSON (normalized).
+
+        ``server``/``client`` are optional only for the minimal disabled form
+        (``{"enabled": false}``); when ``enabled`` is true the normalizer
+        always populates both.
+        """
 
         model_config = ConfigDict(extra="forbid")
 
         enabled: bool
         whitelist: list[str]
         resolve_real_ip: bool
-        server: OAuthServerConfigPayload
-        client: OAuthClientConfigPayload
+        server: OAuthServerConfigPayload | None = None
+        client: OAuthClientConfigPayload | None = None
 
 else:
     TokenExchangeRequest = None
