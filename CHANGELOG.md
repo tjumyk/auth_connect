@@ -7,6 +7,28 @@ are local until the maintainer pushes.
 
 Follow-up hardening on top of the v2 SDK (`6fa9dde`).
 
+
+### Merge of `origin/master` (2026-12-24)
+
+- Merged the five remote v1-fork commits (`d37c669`, `a482e69`, `4c1161e`,
+  `249b6a4`, `b10d0b9`) into `master` while keeping the v2 tree (`3be543f`).
+  Each remote change was reviewed and deliberately not carried into v2:
+  - `d37c669` (`_is_oauth_skipped` export) — v2 already exports
+    `is_oauth_skipped` and the `_is_oauth_skipped` alias (D-3).
+  - `a482e69` (callback `login_callback`, `mobile`/`real_name`,
+    `build_oauth_connect_url`) — D-1/D-2/D-3 are deferred for the
+    kwjw/kwjw_dc/help_chat/neops compatibility track; the remote code targets
+    the removed v1 flow.
+  - `4c1161e` (`build_oauth_logout_url`) — D-3 deferred; browser logout keeps
+    current-session-only semantics.
+  - `249b6a4` (env config + `public_url`/`internal_url`) — D-4 deferred; the
+    remote implementation calls the removed v1 endpoints (`/oauth/connect`,
+    `/api/oauth/token`).
+  - `b10d0b9` (missing config → disabled stub by default) — v2 supports the
+    minimal `{"enabled": false}` config and opt-in
+    `init_app(..., missing_config="disabled")`; the default stays fail-fast.
+- Remote history is preserved by the merge commit (normal push, no force-push).
+
 ### Added
 
 - **D-3** — public `oauth.is_oauth_skipped()` helper: returns `True` when
